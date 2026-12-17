@@ -139,6 +139,19 @@ Pico WH s displejem ST7735 (původní RSS klient) – měří uvnitř, posílá 
 `indoor_station` a na displeji střídá přehled počasí s RSS titulky.
 Zapojení, knihovny a nastavení: [firmware/indoor/README.md](firmware/indoor/README.md).
 
+## CO2 v místnostech
+
+Dvě stanice XIAO ESP32C3 + SCD41 (Roklinka, Rohan): CO2, teplota, vlhkost.
+Zapojení a instalace: [firmware/co2/README.md](firmware/co2/README.md).
+
+## Radiace
+
+Geigerův počítač DFRobot SEN0463 (trubice M4011) ve venkovní stanici:
+napájení 3V3 a GND z ESP32, signál (D) na **GPIO 33**. Firmware počítá impulzy,
+server z nich dělá průměr za 30 minut a přepočet 153,8 CPM = 1 µSv/h
+(jiná trubice: `METEO_CPM_PER_USVH` v `/etc/meteo/meteo.env`). Běžné pozadí
+je 0,1–0,2 µSv/h. Pozor: na desce je kolem trubice napětí ~400 V.
+
 ## ESP32
 
 Ve složce `firmware/`: `main.py` a `config.example.py`. Zkopíruj `config.example.py`

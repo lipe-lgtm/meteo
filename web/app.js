@@ -14,6 +14,7 @@ const CACHE_KEY = 'meteo:last';
 const $app = document.getElementById('app');
 const nf1 = new Intl.NumberFormat('cs-CZ', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const nf0 = new Intl.NumberFormat('cs-CZ', { maximumFractionDigits: 0 });
+const nf2 = new Intl.NumberFormat('cs-CZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dateLong = new Intl.DateTimeFormat('cs-CZ', { weekday: 'long', day: 'numeric', month: 'long' });
 const timeHM = new Intl.DateTimeFormat('cs-CZ', { hour: '2-digit', minute: '2-digit' });
 const dayShort = new Intl.DateTimeFormat('cs-CZ', { weekday: 'short' });
@@ -101,6 +102,7 @@ const ICONS = {
   thermo: 'M14 14.8V5a2 2 0 1 0-4 0v9.8a4 4 0 1 0 4 0z',
   radar: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM12 12l6-6',
   play: 'M8 5.5v13l10.5-6.5z',
+  radiation: 'M12 10.2a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6zM10.6 10.6L6.3 3.6A9.5 9.5 0 0 0 2.5 10.2h8.1zM13.4 10.6l4.3-7A9.5 9.5 0 0 1 21.5 10.2h-8.1zM10.8 14.1l-4.4 6.9a9.5 9.5 0 0 0 11.2 0l-4.4-6.9',
   bell: 'M6 9a6 6 0 1 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9zM10 20a2.2 2.2 0 0 0 4 0',
   pause: 'M7 5h3v14H7zM14 5h3v14h-3z',
   cloud: 'M7 18h10a4 4 0 0 0 .4-8A6 6 0 0 0 6.1 11 3.5 3.5 0 0 0 7 18z',
@@ -139,7 +141,26 @@ const METRICS = {
   pm25:        { label: 'Jemné částice PM2.5', unit: 'µg/m³', suffix: '', fmt: (v) => nf0.format(v), sensor: 'PMS5003, měří každých 10 minut' },
   pm10:        { label: 'Částice PM10', unit: 'µg/m³', suffix: '', fmt: (v) => nf0.format(v), sensor: 'PMS5003, měří každých 10 minut' },
   light:       { label: 'Osvětlení', unit: 'lx', suffix: '', fmt: (v) => nf0.format(v), sensor: 'BH1750' },
+  co2:         { label: 'CO₂', unit: 'ppm', suffix: '', fmt: (v) => nf0.format(v), sensor: 'SCD41 (LaskaKit), NDIR, nová hodnota každých 5 s' },
+  radiation:   { label: 'Radiace', unit: 'µSv/h', suffix: '', fmt: (v) => nf2.format(v), sensor: 'Geigerův počítač DFRobot SEN0463 (trubice M4011), průměr za 30 minut' },
 };
+// krátké názvy pro místnosti s CO2 čidlem („Teplota – Rohan“)
+const SHORT = { temperature: 'Teplota', humidity: 'Vlhkost', co2: 'CO₂', radiation: 'Radiace' };
+
+// CO2 v místnosti (ppm): běžná doporučení pro větrání
+const CO2_BANDS = [
+  { max: 800, key: 'good', label: 'Výborný vzduch' },
+  { max: 1000, key: 'good', label: 'Dobrý vzduch' },
+  { max: 1400, key: 'moderate', label: 'Brzy vyvětrej' },
+  { max: Infinity, key: 'bad', label: 'Vyvětrej' },
+];
+const co2Band = (ppm) => CO2_BANDS.find((b) => ppm <= b.max);
+
+function radiationLabel(usvh) {
+  if (usvh < 0.3) return 'běžné pozadí';
+  if (usvh < 1) return 'mírně zvýšené';
+  return 'zvýšené';
+}
 
 function fmtSigned(v, digits) {
   const f = digits ? nf1 : nf0;
@@ -194,8 +215,12 @@ function lineChart(points, { width = 350, height = 200, compact = false } = {}) 
   const min = Math.min(...vals);
   const max = Math.max(...vals);
   const span = max - min || 1;
-  const lo = compact ? min - span * 0.15 : Math.floor(min - span * 0.1);
-  const hi = compact ? max + span * 0.15 : Math.ceil(max + span * 0.1);
+  // zaokrouhlení osy na „hezký“ krok podle rozsahu (i pro radiaci 0,12–0,18)
+  const unit = 10 ** Math.floor(Math.log10(span * 1.2));
+  const lo = compact ? min - span * 0.15 : Math.floor((min - span * 0.1) / unit) * unit;
+  const hi = compact ? max + span * 0.15 : Math.ceil((max + span * 0.1) / unit) * unit;
+  const tickDigits = Math.max(0, Math.min(3, -Math.floor(Math.log10((hi - lo) / 2 || 1))));
+  const tickFmt = new Intl.NumberFormat('cs-CZ', { minimumFractionDigits: tickDigits, maximumFractionDigits: tickDigits });
   const top = compact ? 4 : 20;
   const bottom = height - (compact ? 4 : 6);
   const right = compact ? width - 4 : width - 36;
@@ -218,7 +243,7 @@ function lineChart(points, { width = 350, height = 200, compact = false } = {}) 
       const gy = top + (bottom - top) * frac;
       const gv = hi - (hi - lo) * frac;
       svg.append(s('line', { x1: 0, y1: gy, x2: width, y2: gy, stroke: '#1f2630' }));
-      svg.append(s('text', { x: width, y: gy - 6, 'text-anchor': 'end', fill: '#7d8896', 'font-size': 11, text: nf0.format(gv) }));
+      svg.append(s('text', { x: width, y: gy - 6, 'text-anchor': 'end', fill: '#7d8896', 'font-size': 11, text: tickFmt.format(gv) }));
     }
     svg.append(s('path', { d: `M${coords.map((c) => c.join(',')).join(' L')} L${last[0]},${bottom} L${coords[0][0]},${bottom} Z`, fill: `url(#${id})` }));
   }
@@ -475,6 +500,37 @@ function indoorTile(indoor, now) {
       indoor.humidity ? h('span', { class: 'unit', text: `${nf0.format(indoor.humidity.value)} %` }) : null));
 }
 
+function co2Tiles(data, now) {
+  const names = Object.fromEntries(data.stations.stations.map((st) => [st.id, st.name]));
+  const rooms = Object.entries(data.latest.stations).filter(([, m]) => m.co2)
+    .sort(([a], [b]) => (names[a] || a).localeCompare(names[b] || b, 'cs'));
+  if (!rooms.length) return null;
+  return h('div', { class: 'grid2' }, rooms.map(([id, m]) => {
+    const band = co2Band(m.co2.value);
+    const extra = [m.temperature ? `${fmtSigned(m.temperature.value, 1)}°` : null, m.humidity ? `${nf0.format(m.humidity.value)} %` : null]
+      .filter(Boolean).join(' · ');
+    return h('a', { class: 'card tile', href: `#/detail/co2/${id}`, 'aria-label': `${names[id] || id}: CO₂ ${nf0.format(m.co2.value)} ppm, ${band.label}` },
+      h('div', { class: 'tile-label' }, h('span', { class: `dot ${band.key}` }), h('span', { text: names[id] || id })),
+      h('div', { class: 'tile-value' },
+        h('span', { class: `num ${now - m.co2.ts > STALE_AFTER ? 'stale' : ''}`, text: nf0.format(m.co2.value) }),
+        h('span', { class: 'unit', text: 'ppm' })),
+      h('span', { class: `tile-sub ${band.key}`, text: band.label }),
+      extra ? h('span', { class: 'tile-sub', text: extra }) : null);
+  }));
+}
+
+function radiationRow(out, now) {
+  const v = out.radiation;
+  if (!v) return null;
+  const cpm = out.cpm ? ` · ${nf0.format(out.cpm.value)} CPM` : '';
+  return h('a', { class: 'card row', href: '#/detail/radiation' },
+    h('span', { class: 'row-icon' }, icon('radiation', { color: '#7cc4f2' })),
+    h('span', { class: 'row-text' },
+      h('span', { class: 'row-title', text: 'Radiace' }),
+      h('span', { class: 'sub', text: `${capitalize(radiationLabel(v.value))}${cpm}` })),
+    h('span', { class: `row-value ${now - v.ts > STALE_AFTER ? 'stale' : ''}`, text: `${nf2.format(v.value)} µSv/h` }));
+}
+
 function lightRow(v, now) {
   if (!v) return null;
   return h('a', { class: 'card row', href: '#/detail/light' },
@@ -547,10 +603,12 @@ function overviewView(data, { cachedAt } = {}) {
         heroCard(out.temperature, data.temp, now,
           sensorProblem(data.stations.stations.find((x) => x.id === OUTDOOR), 'ds18b20', 'temperature')),
         airCard(out, now),
-        h('div', { class: 'grid2' }, humidityTile(out.humidity, now), indoorTile(indoor, now))),
+        h('div', { class: 'grid2' }, humidityTile(out.humidity, now), indoorTile(indoor, now)),
+        co2Tiles(data, now)),
       h('div', { class: 'col' },
         forecastCard(data.forecast),
         radarRow(data.forecast),
+        radiationRow(out, now),
         lightRow(out.light, now),
         moonRow())),
     tabbar('home'));
@@ -589,7 +647,11 @@ async function viewDetail(metric, station = OUTDOOR) {
   const stationInfo = st.stations.find((x) => x.id === station);
   const now = latest.now;
   const cur = (latest.stations[station] || {})[metric];
-  const title = station === INDOOR ? meta.label.replace('venku', 'uvnitř') : meta.label;
+  let title = station === INDOOR ? meta.label.replace('venku', 'uvnitř') : meta.label;
+  if (station && station !== OUTDOOR && station !== INDOOR) {
+    const st = await api('/stations').then((r) => r.stations.find((x) => x.id === station)).catch(() => null);
+    title = `${SHORT[metric] || meta.label} – ${st ? st.name : station}`;
+  }
   const pts = hist.points;
 
   document.title = `Meteo – ${title}`;
@@ -646,6 +708,8 @@ const SENSORS = [
   { key: 'dht22', label: 'Vlhkost', part: 'DHT22', metric: 'humidity' },
   { key: 'bh1750', label: 'Světlo', part: 'BH1750', metric: 'light' },
   { key: 'pms5003', label: 'Kvalita vzduchu', part: 'PMS5003', metric: 'pm25' },
+  { key: 'scd41', label: 'CO₂', part: 'SCD41', metric: 'co2', fmt: (s) => s.co2 != null ? `${nf0.format(s.co2)} ppm` : '' },
+  { key: 'geiger', label: 'Radiace', part: 'Geiger M4011', metric: 'cpm', fmt: (s) => s.cpm != null ? `${nf0.format(s.cpm)} CPM` : '' },
 ];
 const RESET_CAUSES = { 1: 'zapnutí napájení', 2: 'reset tlačítkem', 3: 'watchdog', 4: 'probuzení', 5: 'softwarový restart' };
 
@@ -772,6 +836,10 @@ const RULES = [
   { key: 'rain', title: 'Déšť do hodiny', fields: [['Předpověď na hodinu aspoň', 'mm', 'mm', 0.1]],
     note: 'Nejvýš jednou za 3 hodiny.' },
   { key: 'air', title: 'Zhoršený vzduch', fields: [['Průměr PM2.5 za půl hodiny od', 'pm25', 'µg/m³', 5]] },
+  { key: 'co2', title: 'Vydýchaný vzduch (CO₂)', fields: [['Průměr za 10 min od', 'ppm', 'ppm', 100]],
+    note: 'Pro každou místnost zvlášť. V nočním klidu se jen zapíše, ráno je souhrn v historii.' },
+  { key: 'radiation', title: 'Zvýšená radiace', fields: [['Průměr za 30 min od', 'usvh', 'µSv/h', 0.05]],
+    note: 'Běžné pozadí je 0,1–0,2 µSv/h. Přijde i v nočním klidu.' },
   { key: 'sensor', title: 'Porucha čidla', fields: [], note: 'Když čidlo hlásí chybu déle než 10 minut.' },
   { key: 'quiet', title: 'Noční klid', fields: [['Od', 'from', 'h', 1], ['Do', 'to', 'h', 1]],
     note: 'V klidu přijde jen mráz. Ostatní ráno, pokud pořád platí.' },
@@ -961,7 +1029,8 @@ function historySection(history) {
         h('span', { class: 'row-title', text: n.title }),
         h('span', { class: 'age', text: fmt.format(new Date(n.ts * 1000)) })),
       h('span', { class: 'sub', text: n.body }),
-      n.sent === 0 ? h('span', { class: 'tag', text: 'čeká na konec nočního klidu' })
+      n.sent === 3 ? h('span', { class: 'tag', text: 'jen v aplikaci, bez upozornění' })
+        : n.sent === 0 ? h('span', { class: 'tag', text: 'čeká na konec nočního klidu' })
         : n.sent === 2 ? h('span', { class: 'tag', text: 'v nočním klidu, mezitím pominulo' }) : null)))
       : h('p', { class: 'note', text: 'Zatím nic. Až se něco stane, najdeš to tady.' }));
 }

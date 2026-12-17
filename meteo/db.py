@@ -95,6 +95,9 @@ METRICS = {
     "pm25":          (0.0, 2000.0),
     "pm10":          (0.0, 2000.0),
     "aqi":           (0.0, 500.0),
+    "co2":           (250.0, 10000.0),     # ppm (SCD41 měří 400–5000)
+    "cpm":           (0.0, 100000.0),      # impulzy Geigerova počítače za minutu
+    "radiation":     (0.0, 1000.0),        # µSv/h – klouzavý průměr, počítá server
 }
 
 

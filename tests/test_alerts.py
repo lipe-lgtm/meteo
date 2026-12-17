@@ -204,3 +204,53 @@ def test_frost_forecast_once_per_evening(app, push):
         alerts.check(conn, settings, sender(conn), fc, now=t)
         alerts.check(conn, settings, sender(conn), fc, now=t + 3600)
         assert [dev.decrypt(b)["title"] for _, b, _ in outbox] == ["V noci bude mrznout"]
+
+
+def _co2(conn, station, value, ts):
+    conn.execute("INSERT INTO readings (station_id, ts, metric, value) VALUES (?, ?, 'co2', ?)", (station, ts, value))
+    conn.execute("UPDATE stations SET last_seen = ? WHERE id = ?", (ts, station))
+    conn.commit()
+
+
+def test_co2_alert_by_day_silent_at_night_with_morning_summary(app, push):
+    dev, outbox, sender = _setup(app, push)
+    with app.app_context():
+        conn = db.get_db()
+        conn.execute("INSERT INTO stations (id, name, api_key_hash, created_at) VALUES ('co2_rohan', 'Rohan', 'x', 0)")
+        settings = alerts.load_settings(conn)
+        t = PRAGUE_NOON
+        for i in range(5):                                   # den: 1500 ppm 20 min → upozornění
+            _co2(conn, "co2_rohan", 1500, t + i * 300)
+            alerts.check(conn, settings, sender(conn), now=t + i * 300 + 5)
+        assert [dev.decrypt(b)["title"] for _, b, _ in outbox] == ["Vyvětrej – Rohan"]
+        for i in range(3):                                   # vyvětráno
+            _co2(conn, "co2_rohan", 600, t + 3600 + i * 300)
+            alerts.check(conn, settings, sender(conn), now=t + 3600 + i * 300 + 5)
+
+        n = PRAGUE_NIGHT                                     # noc: vysoké CO2 3 hodiny → nic nepřijde
+        for i in range(36):
+            _co2(conn, "co2_rohan", 1600 + i * 5, n + i * 300)
+            alerts.check(conn, settings, sender(conn), now=n + i * 300 + 5)
+        assert len(outbox) == 1
+        m = PRAGUE_NIGHT + 7 * 3600 + 60                     # 7:01 – konec klidu, souhrn jen v aplikaci
+        _co2(conn, "co2_rohan", 900, m - 30)
+        alerts.check(conn, settings, sender(conn), now=m)
+        assert len(outbox) == 1
+        rows = conn.execute("SELECT rule, title, body, sent FROM notifications ORDER BY id").fetchall()
+        night = [r for r in rows if r["rule"] == "co2_night:co2_rohan"]
+        assert len(night) == 1 and night[0]["sent"] == 3 and "1775" in night[0]["title"]
+        assert "3 h" in night[0]["body"] or "2 h" in night[0]["body"]
+        assert all(r["sent"] == 3 for r in rows if r["rule"] == "co2:co2_rohan" and r["sent"] != 1)
+
+
+def test_radiation_passes_quiet_hours(app, push):
+    dev, outbox, sender = _setup(app, push)
+    with app.app_context():
+        conn = db.get_db()
+        settings = alerts.load_settings(conn)
+        t = PRAGUE_NIGHT + 3600
+        for i in range(5):
+            _reading(conn, "radiation", 0.85, t + i * 300)
+            alerts.check(conn, settings, sender(conn), now=t + i * 300 + 5)
+        msgs = [dev.decrypt(b) for _, b, _ in outbox]
+        assert [m["title"] for m in msgs] == ["Zvýšená radiace"] and "0,85" in msgs[0]["body"]

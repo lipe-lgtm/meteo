@@ -1,4 +1,4 @@
-from machine import Pin, ADC, I2C, UART, reset, reset_cause
+from machine import Pin, ADC, I2C, UART, reset, reset_cause, disable_irq, enable_irq
 import time
 from dht import DHT22
 import onewire
@@ -24,7 +24,7 @@ import gc
 #   LED        -> GPIO 2   (onboard)
 # =========================================================
 
-FW_VERSION = "2026-11-22b"
+FW_VERSION = "2026-12-17"
 
 # Diagnostika: stav každého čidla se posílá s daty, aplikace ho ukáže v záložce Stanice.
 # Díky tomu jde ověřit čidlo na balkóně bez kabelu k počítači.
@@ -33,6 +33,7 @@ DIAG = {
     "dht22": {"ok": None, "err": None},
     "bh1750": {"ok": None, "err": None},
     "pms5003": {"ok": None, "bytes": None, "err": None},
+    "geiger": {"ok": None, "cpm": None, "err": None},
 }
 
 
@@ -90,6 +91,49 @@ print("Soil moisture na GPIO 34 (ADC1, neaktivní)")
 
 # Relé modul - GPIO 27
 relay = Pin(27, Pin.OUT)
+
+# ---------------------------------------------------------------- Geigerův počítač
+# DFRobot SEN0463 (trubice M4011): při každé zachycené částici krátce (~300 µs)
+# stáhne výstup k zemi. Počítáme sestupné hrany přerušením, přepočet na µSv/h
+# (153,8 CPM = 1 µSv/h) a průměr za 30 minut dělá server.
+# Napájet z 3V3 – výstup pak má úroveň 3,3 V, kterou ESP32 snese.
+GEIGER_PIN = 33
+NO_PULSE_FAULT_MS = 10 * 60 * 1000   # pozadí je ~25 CPM: 10 min bez impulzu = porucha
+
+geiger_count = 0
+geiger_window = time.ticks_ms()
+geiger_silent_ms = 0
+
+
+def _geiger_irq(_pin):
+    global geiger_count
+    geiger_count += 1
+
+
+geiger = Pin(GEIGER_PIN, Pin.IN, Pin.PULL_UP)
+geiger.irq(trigger=Pin.IRQ_FALLING, handler=_geiger_irq)
+
+
+def read_geiger():
+    """Impulzy od minulého odeslání → CPM. Vrací blok pro payload nebo None."""
+    global geiger_count, geiger_window, geiger_silent_ms
+    state = disable_irq()
+    counts = geiger_count
+    geiger_count = 0
+    enable_irq(state)
+    now = time.ticks_ms()
+    ms = time.ticks_diff(now, geiger_window)
+    geiger_window = now
+    if ms < 10000:
+        return None
+    cpm = counts * 60000 / ms
+    geiger_silent_ms = geiger_silent_ms + ms if counts == 0 else 0
+    if geiger_silent_ms >= NO_PULSE_FAULT_MS:
+        diag_set("geiger", False, "žádné impulzy 10 min (napájení? signál na GPIO 33?)", cpm=0)
+    else:
+        diag_set("geiger", True, cpm=round(cpm, 1))
+    print(f"Geiger: {counts} impulzů za {ms // 1000} s = {cpm:.1f} CPM (~{cpm / 153.8:.3f} µSv/h)")
+    return {"cpm": round(cpm, 1), "counts": counts, "seconds": ms // 1000}
 relay.value(0)
 print("Relé na GPIO 27 (výchozí: VYP)")
 
@@ -486,6 +530,10 @@ def send_data(temp_outdoor, hum_outdoor, light_lux, soil_data, air_quality):
 
         if air_quality is not None:
             sensors_data["air_quality"] = air_quality
+
+        radiation = read_geiger()
+        if radiation is not None:
+            sensors_data["radiation"] = radiation
 
         data = {
             "device_id": DEVICE_ID,

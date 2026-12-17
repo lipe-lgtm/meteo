@@ -12,3 +12,4 @@ venv/
 !deploy/meteo.env.example
 firmware/config.py
 firmware/indoor/settings.toml
+firmware/co2/config.py

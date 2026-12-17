@@ -419,3 +419,22 @@ def test_old_users_table_gets_session_version(tmp_path):
     conn.close()
     create_app({"DATABASE": str(path), "SECRET_KEY": "t", "TESTING": True})
     assert sqlite3.connect(path).execute("SELECT session_version FROM users").fetchone()[0] == 1
+
+
+# ------------------------------------------------------------------ CO2 a radiace
+
+def test_co2_and_radiation_ingest(app, client):
+    body = {"sensors": {"co2": {"co2": 812, "temperature": 21.3, "humidity": 44.1}}}
+    r = client.post("/api/v1/ingest", json=body, headers={"X-API-Key": KEY})
+    assert r.json["stored"] == 3 and r.json["rejected"] == []
+    r = client.post("/api/v1/ingest", json={"sensors": {"co2": {"co2": 90000}}}, headers={"X-API-Key": KEY})
+    assert r.json["rejected"] == [{"metric": "co2", "value": 90000}]
+
+    # radiace: průměr impulzů za 30 min / 153,8
+    for cpm in (20, 30, 25):
+        client.post("/api/v1/ingest", json={"sensors": {"radiation": {"cpm": cpm}}}, headers={"X-API-Key": KEY})
+    with app.app_context():
+        from meteo import db as _db
+        rows = _db.get_db().execute(
+            "SELECT value FROM readings WHERE metric = 'radiation' ORDER BY rowid").fetchall()
+    assert [r["value"] for r in rows] == [round(20 / 153.8, 3), round(25 / 153.8, 3), round(25 / 153.8, 3)]

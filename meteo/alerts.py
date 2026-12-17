@@ -23,6 +23,8 @@ DEFAULTS = {
     "rain": {"on": True, "mm": 0.2},
     "air": {"on": True, "pm25": 35},
     "sensor": {"on": True},
+    "co2": {"on": True, "ppm": 1400},
+    "radiation": {"on": True, "usvh": 0.4},
     "quiet": {"on": True, "from": 22, "to": 7},
 }
 LIMITS = {
@@ -31,14 +33,19 @@ LIMITS = {
     ("frost_forecast", "below"): (-30, 10),
     ("rain", "mm"): (0.1, 20),
     ("air", "pm25"): (5, 500),
+    ("co2", "ppm"): (600, 5000),
+    ("radiation", "usvh"): (0.2, 100),
     ("quiet", "from"): (0, 23),
     ("quiet", "to"): (0, 23),
 }
 # Tyto zprávy projdou i nočním klidem
-URGENT = {"frost"}
+URGENT = {"frost", "radiation"}
+# Tyto se v nočním klidu jen zapíšou (bez upozornění, ani ráno); ráno je souhrn v aplikaci
+SILENT_AT_NIGHT = {"co2"}
 SENSOR_NAMES = {"ds18b20": "teploty (DS18B20)", "dht22": "vlhkosti (DHT22)",
+                "scd41": "CO₂ (SCD41)", "geiger": "radiace (Geiger)",
                 "bh1750": "světla (BH1750)", "pms5003": "kvality vzduchu (PMS5003)"}
-SENSOR_METRIC = {"temperature": "ds18b20", "humidity": "dht22", "light": "bh1750",
+SENSOR_METRIC = {"co2": "scd41", "cpm": "geiger", "temperature": "ds18b20", "humidity": "dht22", "light": "bh1750",
                  "pm25": "pms5003", "pm10": "pms5003", "pm1": "pms5003"}
 
 
@@ -146,13 +153,16 @@ class Sender:
 
 
 def notify(conn, sender, rule, title, body, now, quiet, url="/"):
-    hold = quiet and rule.split(":")[0] not in URGENT
+    base = rule.split(":")[0]
+    hold = quiet and base not in URGENT
+    silent = (quiet and base in SILENT_AT_NIGHT) or base == "co2_night"
+    sent = 3 if silent else (0 if hold else 1)        # 3 = jen v aplikaci, bez upozornění
     cur = conn.execute(
         "INSERT INTO notifications (ts, rule, title, body, sent) VALUES (?, ?, ?, ?, ?)",
-        (now, rule, title, body, 0 if hold else 1),
+        (now, rule, title, body, sent),
     )
     conn.commit()
-    if not hold:
+    if sent == 1:
         sender.push({"title": title, "body": body, "tag": rule, "url": url, "ts": now,
                      "id": cur.lastrowid, "urgent": rule.split(":")[0] in URGENT})
 
@@ -337,7 +347,64 @@ def check(conn, settings, sender, forecast=None, now=None):
              message=lambda: ("Zhoršená kvalita vzduchu",
                               f"PM2.5 {fmt(pm, 0)} µg/m³ za poslední půlhodinu. Raději nevětrej."))
 
+    # CO2 v místnostech (SCD41) – stanice, které CO2 posílají
+    cfg = settings["co2"]
+    rooms = conn.execute(
+        "SELECT DISTINCT s.id, s.name FROM stations s JOIN readings r ON r.station_id = s.id "
+        "WHERE r.metric = 'co2' AND r.ts > ?", (now - 2 * 86400,)).fetchall()
+    for room in rooms:
+        rule = f"co2:{room['id']}"
+        ppm = _avg(conn, room["id"], "co2", 10 * 60, now)
+        st = _state(conn, rule)
+        limit = cfg["ppm"] - (200 if st["active"] else 0)
+        ctx.step(rule, None if ppm is None else (cfg["on"] and ppm >= limit), hold=10 * 60,
+                 message=lambda room=room, ppm=ppm: (f"Vyvětrej – {room['name']}",
+                                                    f"CO₂ {fmt(ppm, 0)} ppm (práh {cfg['ppm']} ppm)."))
+
+    # Radiace – klouzavý průměr za 30 min (počítá server při příjmu dat)
+    cfg = settings["radiation"]
+    usvh = _latest(conn, OUTDOOR, "radiation", 30 * 60, now)
+    st = _state(conn, "radiation")
+    limit = cfg["usvh"] * (0.75 if st["active"] else 1.0)
+    ctx.step("radiation", None if usvh is None else (cfg["on"] and usvh >= limit), hold=15 * 60,
+             message=lambda: ("Zvýšená radiace",
+                              f"{fmt(usvh, 2)} µSv/h (průměr 30 min, běžné pozadí 0,1–0,2). "
+                              "Porovnej s monitorovací sítí SÚJB – může jít i o poruchu čidla."),
+             resolved=("Radiace zpět v normálu", "Průměr klesl pod práh."))
+
+    night_summary(conn, settings, ctx, rooms, now, quiet)
+
     conn.commit()
     if not quiet:
         flush_held(conn, sender, now, ctx.active)
     return ctx.active
+
+
+def night_summary(conn, settings, ctx, rooms, now, quiet):
+    """Po skončení nočního klidu zapíše souhrn CO2 za noc – jen do aplikace, bez upozornění."""
+    st = _state(conn, "quiet_period")
+    if quiet:
+        if not st["active"]:
+            st.update(active=1, since=now)
+            _save(conn, "quiet_period", st)
+        return
+    if not st["active"]:
+        return
+    start = st["since"] or now - 9 * 3600
+    st.update(active=0, since=None)
+    _save(conn, "quiet_period", st)
+    limit = settings["co2"]["ppm"]
+    for room in rooms:
+        rows = conn.execute(
+            "SELECT ts, value FROM readings WHERE station_id = ? AND metric = 'co2' AND ts BETWEEN ? AND ? "
+            "ORDER BY ts", (room["id"], start, now)).fetchall()
+        if not rows:
+            continue
+        peak = max(r["value"] for r in rows)
+        above = sum(min(b["ts"] - a["ts"], 900) for a, b in zip(rows, rows[1:]) if a["value"] >= limit)
+        if peak < limit:
+            continue
+        h, m = divmod(round(above / 60), 60)
+        dur = f"{h} h {m} min" if h else f"{m} min"
+        notify(conn, ctx.sender, f"co2_night:{room['id']}", f"Noc – {room['name']}: CO₂ až {fmt(peak, 0)} ppm",
+               f"Nad {limit} ppm zhruba {dur}. Na noc pootevři okno nebo dveře.", now, False)

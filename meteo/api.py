@@ -54,7 +54,7 @@ def extract_readings(sensors):
     """
     out = []
     if not isinstance(sensors, dict):
-        return out
+        return [], []
 
     for block in ("outdoor", "indoor"):
         part = sensors.get(block)
@@ -68,6 +68,16 @@ def extract_readings(sensors):
     soil = sensors.get("soil")
     if isinstance(soil, dict):
         out.append(("soil_moisture", soil.get("moisture")))
+
+    co2 = sensors.get("co2")              # SCD41: CO2 + teplota a vlhkost místnosti
+    if isinstance(co2, dict):
+        out.append(("co2", co2.get("co2")))
+        out.append(("temperature", co2.get("temperature")))
+        out.append(("humidity", co2.get("humidity")))
+
+    rad = sensors.get("radiation")         # Geigerův počítač: impulzy za minutu
+    if isinstance(rad, dict):
+        out.append(("cpm", rad.get("cpm")))
 
     aq = sensors.get("air_quality")
     if isinstance(aq, dict):
@@ -142,6 +152,8 @@ def ingest():
         "INSERT INTO readings (station_id, ts, metric, value) VALUES (?, ?, ?, ?)",
         [(g.station_id, ts, m, v) for m, v in readings],
     )
+    if any(m == "cpm" for m, _ in readings):
+        _store_radiation(conn, g.station_id, ts)
     conn.execute(
         "UPDATE stations SET last_seen = ?, last_uptime = ?, diag = ?, diag_at = ? WHERE id = ?",
         (ts, _num(body.get("uptime")), blob, ts, g.station_id),
@@ -156,6 +168,25 @@ def ingest():
         )
     conn.commit()
     return jsonify(ok=True, stored=len(readings), rejected=rejected)
+
+
+RADIATION_WINDOW = 30 * 60
+
+
+def _store_radiation(conn, station_id, ts):
+    """Dávkový příkon z průměru impulzů za 30 minut.
+
+    Při běžném pozadí (~25 CPM) skáče minutová hodnota o ±20 %, z jednoho
+    měření by byl graf jen šum. Převod podle trubice M4011: 153,8 CPM = 1 µSv/h.
+    """
+    row = conn.execute(
+        "SELECT AVG(value) AS cpm, COUNT(*) AS n FROM readings "
+        "WHERE station_id = ? AND metric = 'cpm' AND ts > ?",
+        (station_id, ts - RADIATION_WINDOW)).fetchone()
+    if row and row["n"]:
+        usvh = row["cpm"] / current_app.config["CPM_PER_USVH"]
+        conn.execute("INSERT INTO readings (station_id, ts, metric, value) VALUES (?, ?, 'radiation', ?)",
+                     (station_id, ts, round(usvh, 3)))
 
 
 @bp.get("/station/relay")
